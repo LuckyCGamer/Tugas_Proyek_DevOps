@@ -1,5 +1,4 @@
 name: CI/CD Laundry App
-
 on:
   push:
     branches: [ "main" ]
@@ -8,21 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "Push the image to Docker Hub"
+        description: "Push the image to Docker Hub and deploy"
         type: boolean
         default: false
       tag:
         description: "Extra image tag, e.g. v1.0 (optional)"
         type: string
         default: ""
-
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
-
 jobs:
   secrets:
     name: Secret scan (Gitleaks)
@@ -31,8 +27,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
-
+          fetch-depth: 0
       - name: Scan for committed secrets
         uses: gitleaks/gitleaks-action@v2
         env:
@@ -43,24 +38,17 @@ jobs:
     needs: secrets
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js 20
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
-
       - name: Install dependencies
         run: npm ci
-
       - name: Check syntax of all JavaScript files
         run: find server public -name "*.js" -print0 | xargs -0 -n1 node --check
-
       - name: Lint (skipped if there is no lint script)
         run: npm run lint --if-present
-
       - name: Unit test (skipped if there is no test script)
         run: npm test --if-present
 
@@ -90,28 +78,21 @@ jobs:
       DB_NAME: laundry_db
       JWT_SECRET: ci-test-secret
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js 20
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
-
       - name: Install dependencies
         run: npm ci
-
       - name: Import database schema (any .sql file in the repo)
         run: |
           for f in $(find . -name "*.sql" -not -path "./node_modules/*" | sort); do
             echo "Importing $f"
             mysql -h 127.0.0.1 -uroot -proot laundry_db < "$f" || echo "Import of $f failed, continuing"
           done
-
       - name: Start the app in the background
         run: npm start > app.log 2>&1 &
-
       - name: Wait for /api/health
         run: |
           for i in $(seq 1 30); do
@@ -125,46 +106,49 @@ jobs:
           done
           echo "App is not healthy"
           exit 1
-
       - name: Show app log on failure
         if: failure()
         run: cat app.log
 
   config:
-    name: Validate Docker files
+    name: Validate Docker and Kubernetes files
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
       - name: Validate docker-compose.yml
         run: docker compose config -q
-
-      - name: Lint Dockerfile (Hadolint)
+      - name: Lint backend Dockerfile (Hadolint)
         uses: hadolint/hadolint-action@v3.1.0
         with:
           dockerfile: Dockerfile
+      - name: Lint frontend Dockerfile (Hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: frontend/Dockerfile
+      - name: Validate Kubernetes manifests (kubeconform)
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar xz
+          ./kubeconform -strict -summary k8s/
 
   docker:
     name: Docker (build and push to Docker Hub)
     needs: [test, secrets, config, smoke]
-    if: github.event_name == 'workflow_dispatch' && inputs.publish == true
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish == true)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-  
+      - uses: actions/checkout@v4
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-  
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
-  
-      - name: Generate image tags
-        id: meta
+
+      - name: Generate backend tags
+        id: meta_be
         uses: docker/metadata-action@v5
         with:
           images: ${{ secrets.DOCKERHUB_USERNAME }}/laundry-app
@@ -172,13 +156,83 @@ jobs:
             type=raw,value=latest
             type=sha
             type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
-  
-      - name: Build and push image
+      - name: Build and push backend
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: ./Dockerfile
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ steps.meta_be.outputs.tags }}
+          labels: ${{ steps.meta_be.outputs.labels }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Generate frontend tags
+        id: meta_fe
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ secrets.DOCKERHUB_USERNAME }}/laundry-frontend
+          tags: |
+            type=raw,value=latest
+            type=sha
+            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
+      - name: Build and push frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./frontend/Dockerfile
+          push: true
+          tags: ${{ steps.meta_fe.outputs.tags }}
+          labels: ${{ steps.meta_fe.outputs.labels }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+  deploy:
+    name: Deploy to Kubernetes (rolling update)
+    needs: docker
+    runs-on: [self-hosted, Windows, k8s]
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check cluster and secret
+        run: |
+          kubectl config use-context docker-desktop
+          kubectl get secret laundry-secret -n laundry
+          if ($LASTEXITCODE -ne 0) { Write-Error "laundry-secret belum ada"; exit 1 }
+
+      - name: Apply manifests
+        run: |
+          kubectl apply -f k8s/
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Set image to this commit
+        run: |
+          $tag = "sha-" + $env:GITHUB_SHA.Substring(0,7)
+          $user = "${{ secrets.DOCKERHUB_USERNAME }}"
+          Write-Output "Deploying tag $tag"
+          kubectl set image deployment/backend backend="$user/laundry-app:$tag" -n laundry
+          kubectl set image deployment/frontend frontend="$user/laundry-frontend:$tag" -n laundry
+          kubectl annotate deployment/backend deployment/frontend -n laundry kubernetes.io/change-cause="commit $tag" --overwrite
+
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/backend -n laundry --timeout=300s
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          kubectl rollout status deployment/frontend -n laundry --timeout=300s
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          kubectl rollout undo deployment/backend -n laundry
+          kubectl rollout undo deployment/frontend -n laundry
+
+      - name: Show result
+        if: always()
+        run: |
+          kubectl get deploy -n laundry -o wide
+          kubectl get pods -n laundry
+          kubectl get hpa -n laundry
