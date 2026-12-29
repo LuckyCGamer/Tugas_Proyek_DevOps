@@ -22,7 +22,7 @@ spec:
     spec:
       containers:
         - name: backend
-          image: luckycgamer/laundry-app:latest
+          image: luckycgamer/laundry-app:sha-2de6072
           imagePullPolicy: Always
           command: ["node"]
           args: ["server/server.js"]

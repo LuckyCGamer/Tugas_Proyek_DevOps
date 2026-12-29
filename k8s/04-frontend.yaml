@@ -22,7 +22,7 @@ spec:
     spec:
       containers:
         - name: frontend
-          image: luckycgamer/laundry-frontend:v1
+          image: luckycgamer/laundry-frontend:sha-2de6072
           ports:
             - containerPort: 80
           resources:
